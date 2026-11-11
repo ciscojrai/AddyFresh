@@ -7,13 +7,14 @@ import {
   circleRing,
   clipLinesToCircle,
   findNearestPhoto,
+  fetchStreetViewAvailabilityPoints,
   FOCUS_RADIUS_M,
   type LatLng,
   type NearestPhoto,
 } from './street-view-nearest';
 import { mapillaryImagePoint, reverseStreetCity } from './street-view-address';
 
-const TOKEN: string | undefined = import.meta.env.VITE_MAPILLARY_TOKEN || 'MLY|28444101915232228|0e9a0afbabfb720b9bfd451c70e27fa8';
+const TOKEN: string = import.meta.env.VITE_MAPILLARY_TOKEN || 'MLY|28444101915232228|0e9a0afbabfb720b9bfd451c70e27fa8';
 const TOKEN_QS: string = encodeURIComponent(TOKEN);
 
 const SRC_ID = 'mapillary-coverage';
@@ -105,57 +106,108 @@ function ensureCoverage(m: MapLibreMap): boolean {
       });
       added = true;
     }
+    if (!m.getLayer('mapillary-focus-dots')) {
+      m.addLayer({
+        id: 'mapillary-focus-dots',
+        type: 'circle',
+        source: FOCUS_SRC,
+        filter: ['==', '$type', 'Point'],
+        paint: {
+          'circle-radius': 5,
+          'circle-color': MLY_GREEN,
+          'circle-stroke-width': 1.5,
+          'circle-stroke-color': '#ffffff',
+          'circle-opacity': 0.95,
+        },
+      });
+      added = true;
+    }
   } catch {}
   return added;
 }
 
 function drawFocus(m: MapLibreMap, foci: LatLng[]) {
-  if (!m.getStyle()) return;
+  if (!m.getStyle() || !foci.length) return;
   try {
     if (m.getLayer(IMG_LAYER)) {
       m.setFilter(IMG_LAYER, focusFilter(foci));
     }
     const src = m.getSource(FOCUS_SRC) as GeoJSONSource | undefined;
     if (!src) return;
-    const features: any[] = [];
-    if (foci.length && m.getLayer(SEQ_LAYER)) {
-      for (const f of foci) {
-        const p = m.project([f.lng, f.lat]);
-        const rPix = Math.max(40, (FOCUS_RADIUS_M / 111320) * 256 * Math.pow(2, m.getZoom()));
-        const rendered = m.queryRenderedFeatures(
-          [
-            [p.x - rPix, p.y - rPix],
-            [p.x + rPix, p.y + rPix],
-          ],
-          { layers: [SEQ_LAYER] }
-        );
-        const lines: [number, number][][] = [];
-        for (const feat of rendered) {
-          const geom = feat.geometry;
-          if (geom.type === 'LineString') {
-            lines.push(geom.coordinates as [number, number][]);
-          } else if (geom.type === 'MultiLineString') {
-            for (const c of geom.coordinates) {
-              lines.push(c as [number, number][]);
+
+    // Fetch and generate light green street view availability dots and paths
+    fetchStreetViewAvailabilityPoints(foci[0], FOCUS_RADIUS_M, TOKEN)
+      .then((points) => {
+        if (!m.getStyle()) return;
+        const features: any[] = [];
+
+        // Point features for each available street photo dot
+        points.forEach((pt) => {
+          features.push({
+            type: 'Feature',
+            properties: { id: pt.id },
+            geometry: {
+              type: 'Point',
+              coordinates: [pt.lng, pt.lat],
+            },
+          });
+        });
+
+        // Query rendered vector line sequences and clip to focus circle
+        if (m.getLayer(SEQ_LAYER)) {
+          for (const f of foci) {
+            const p = m.project([f.lng, f.lat]);
+            const rPix = Math.max(40, (FOCUS_RADIUS_M / 111320) * 256 * Math.pow(2, m.getZoom()));
+            const rendered = m.queryRenderedFeatures(
+              [
+                [p.x - rPix, p.y - rPix],
+                [p.x + rPix, p.y + rPix],
+              ],
+              { layers: [SEQ_LAYER] }
+            );
+            const lines: [number, number][][] = [];
+            for (const feat of rendered) {
+              const geom = feat.geometry;
+              if (geom.type === 'LineString') {
+                lines.push(geom.coordinates as [number, number][]);
+              } else if (geom.type === 'MultiLineString') {
+                for (const c of geom.coordinates) {
+                  lines.push(c as [number, number][]);
+                }
+              }
+            }
+            for (const piece of clipLinesToCircle(lines, f, FOCUS_RADIUS_M)) {
+              features.push({
+                type: 'Feature',
+                properties: {},
+                geometry: { type: 'LineString', coordinates: piece },
+              });
             }
           }
         }
-        for (const piece of clipLinesToCircle(lines, f, FOCUS_RADIUS_M)) {
+
+        // Also add LineStrings connecting sequential points if no vector lines rendered yet
+        if (features.filter((f) => f.geometry.type === 'LineString').length === 0 && points.length > 1) {
+          const lineCoords: [number, number][] = points.map((p) => [p.lng, p.lat]);
           features.push({
             type: 'Feature',
             properties: {},
-            geometry: { type: 'LineString', coordinates: piece },
+            geometry: {
+              type: 'LineString',
+              coordinates: lineCoords,
+            },
           });
         }
-      }
-    }
-    src.setData({ type: 'FeatureCollection', features });
+
+        src.setData({ type: 'FeatureCollection', features });
+      })
+      .catch(() => {});
   } catch {}
 }
 
 function removeCoverage(m: MapLibreMap) {
   try {
-    for (const id of [SEQ_LAYER, IMG_LAYER, FOCUS_LAYER]) {
+    for (const id of [SEQ_LAYER, IMG_LAYER, FOCUS_LAYER, 'mapillary-focus-dots']) {
       if (m.getLayer(id)) m.removeLayer(id);
     }
     for (const id of [SRC_ID, FOCUS_SRC]) {
@@ -193,11 +245,11 @@ export const StreetViewPanel: React.FC<StreetViewPanelProps> = ({ target, onClos
     ensureCoverage(m);
     drawFocus(m, [{ lat: target.lat, lng: target.lng }]);
 
-    // Smoothly fly globe to street level (zoom 16) with 50° pitch so the green lines are crystal clear
+    // Smoothly fly globe to street level (zoom 16.5) with 55° pitch in 3D mode
     m.flyTo({
       center: [target.lng, target.lat],
       zoom: 16.5,
-      pitch: 52,
+      pitch: 58,
       duration: 1600,
     });
 
@@ -239,6 +291,18 @@ export const StreetViewPanel: React.FC<StreetViewPanelProps> = ({ target, onClos
         setImageId(photo.id);
         setStatus('viewing');
 
+        // Notify 3D Globe of exact photo coordinate so Pegman person icon snaps to it
+        window.dispatchEvent(
+          new CustomEvent('freshaddy:streetview-photo-loaded', {
+            detail: {
+              id: photo.id,
+              lat: photo.lat,
+              lng: photo.lng,
+              distanceM: photo.distanceM,
+            },
+          })
+        );
+
         // Reverse-geocode photo coords for street / city line
         try {
           const pt = await mapillaryImagePoint(photo.id, TOKEN);
@@ -257,6 +321,38 @@ export const StreetViewPanel: React.FC<StreetViewPanelProps> = ({ target, onClos
     };
   }, [target?.lat, target?.lng, target?.title, triggerPanelOpen]);
 
+  // Listen for globe person icon drag/click updates to reload nearest photo at new spot
+  useEffect(() => {
+    const handleUpdate = (e: Event) => {
+      const custom = e as CustomEvent<{ lat: number; lng: number }>;
+      if (!custom.detail || typeof custom.detail.lat !== 'number' || typeof custom.detail.lng !== 'number') return;
+      const { lat, lng } = custom.detail;
+
+      findNearestPhoto({ lat, lng }, TOKEN)
+        .then(async (photo) => {
+          if (!photo) return;
+          setFound({ ...photo, label: target?.title });
+          setImageId(photo.id);
+          setStatus('viewing');
+
+          if (viewerRef.current && typeof viewerRef.current.moveTo === 'function') {
+            viewerRef.current.moveTo(photo.id).catch(() => {});
+          }
+
+          try {
+            const pt = await mapillaryImagePoint(photo.id, TOKEN);
+            const coords = pt ?? { lat: photo.lat, lng: photo.lng };
+            const addr = await reverseStreetCity(coords);
+            if (addr) setPlaceLabel(addr);
+          } catch {}
+        })
+        .catch(() => {});
+    };
+
+    window.addEventListener('freshaddy:update-street-view', handleUpdate);
+    return () => window.removeEventListener('freshaddy:update-street-view', handleUpdate);
+  }, [target?.title]);
+
   // Attach interactive mapillary-js viewer to the bottom sheet
   useEffect(() => {
     if (!imageId || !TOKEN || !viewerHostRef.current) return;
@@ -268,10 +364,29 @@ export const StreetViewPanel: React.FC<StreetViewPanelProps> = ({ target, onClos
         const { Viewer } = await import('mapillary-js');
         if (cancelled || !viewerHostRef.current) return;
         viewerRef.current?.remove();
-        viewerRef.current = new Viewer({
+        const viewer = new Viewer({
           accessToken: TOKEN,
           container: viewerHostRef.current,
           imageId,
+        });
+        viewerRef.current = viewer;
+
+        // When user navigates street view sequence (clicks arrow in 360 viewer), sync person icon on globe
+        viewer.on('image', (evt: any) => {
+          if (evt && evt.image) {
+            const coords = evt.image.lngLat || evt.image.computedLngLat;
+            if (coords) {
+              const lat = typeof coords.lat === 'number' ? coords.lat : coords[1];
+              const lng = typeof coords.lng === 'number' ? coords.lng : coords[0];
+              if (typeof lat === 'number' && typeof lng === 'number') {
+                window.dispatchEvent(
+                  new CustomEvent('freshaddy:streetview-person-moved', {
+                    detail: { lat, lng },
+                  })
+                );
+              }
+            }
+          }
         });
       } catch (err) {
         console.warn('[Mapillary Viewer]:', err);
@@ -289,6 +404,7 @@ export const StreetViewPanel: React.FC<StreetViewPanelProps> = ({ target, onClos
 
   const handleClose = () => {
     triggerPanelClose();
+    window.dispatchEvent(new CustomEvent('freshaddy:streetview-closed'));
     onClose();
   };
 
@@ -326,6 +442,9 @@ export const StreetViewPanel: React.FC<StreetViewPanelProps> = ({ target, onClos
         title="Tap handle to close Street View"
       >
         <div className="w-14 h-1.5 rounded-full bg-slate-500 group-hover:bg-emerald-400 group-hover:w-16 transition-all duration-200 shadow-sm" />
+        <span className="text-[9px] text-slate-500 group-hover:text-emerald-300 tracking-wider uppercase mt-1 font-medium transition-colors">
+          Slide down to close
+        </span>
       </div>
 
       {/* 2. Top Header Bar */}

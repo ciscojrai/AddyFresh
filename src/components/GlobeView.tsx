@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import * as maplibregl from 'maplibre-gl';
-import { EventItem, Mood, CameraPerspective, ThemeMode } from '../types';
+import { EventItem, Mood, CameraPerspective, ThemeMode, StreetViewTarget } from '../types';
 import {
   Plus,
   Minus,
@@ -20,6 +20,7 @@ import {
   Volume2,
   VolumeX,
   Camera,
+  Tag,
 } from 'lucide-react';
 import { haptic } from '../utils/haptics';
 import { initMapLibreWorker } from '../maplibreWorker';
@@ -36,6 +37,11 @@ import {
   buildCameraGeoJSON,
   PublicCamera,
 } from '../utils/publicCameras';
+import {
+  fetchStreetViewAvailabilityPoints,
+  StreetAvailabilityPoint,
+} from './street-view-nearest';
+import { ALL_GEO_LABELS, GeoLabelItem } from '../data/geoLabels';
 
 interface GlobeViewProps {
   events: EventItem[];
@@ -57,12 +63,37 @@ interface GlobeViewProps {
   activeConversationId?: string | null;
   onSendMessage?: (conversationId: string, text: string) => Promise<any> | void;
   onNewChat?: () => void;
+  /** Active Street View target for displaying draggable/moveable Pegman person icon on 3D globe */
+  streetViewTarget?: StreetViewTarget | null;
+  onUpdateStreetViewTarget?: (target: StreetViewTarget) => void;
 }
 
 // Approximate camera altitude in meters from MapLibre zoom level
 function zoomToAltitudeMeters(zoom: number): number {
   const orbitMeters = 18500000 / Math.pow(2, Math.max(0, zoom - 1.2));
   return Math.max(45, Math.round(orbitMeters));
+}
+
+// Crisp Street View Pegman Person SVG for MapLibre Marker
+export function createPegmanIconSvg(): string {
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 56" width="36" height="42">
+    <ellipse cx="24" cy="50" rx="14" ry="5" fill="rgba(5,203,99,0.4)" stroke="#05cb63" stroke-width="1.8" />
+    <ellipse cx="24" cy="50" rx="7" ry="2.5" fill="#05cb63" />
+    <filter id="pegman-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="#000000" flood-opacity="0.85"/>
+    </filter>
+    <g filter="url(#pegman-shadow)">
+      <circle cx="24" cy="11" r="7.2" fill="#facc15" stroke="#713f12" stroke-width="1.4"/>
+      <path d="M16 20 C16 18, 32 18, 32 20 L30 33 C30 34, 28 35, 27 35 L27 46 C27 47.5, 25 47.5, 25 46 L24.5 36 L23.5 36 L23 46 C23 47.5, 21 47.5, 21 46 L21 35 C20 35, 18 34, 18 33 Z" fill="#facc15" stroke="#713f12" stroke-width="1.4" stroke-linejoin="round"/>
+      <circle cx="22" cy="9.5" r="2.2" fill="#fef08a" opacity="0.9"/>
+    </g>
+  </svg>`;
+}
+
+// Data URL of Pegman Person Icon for Cesium 3D Billboard
+export function createPegmanDataUrl(): string {
+  const svg = createPegmanIconSvg();
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
 // Create a clean, modern event pin dot for Cesium 3D billboards with high-visibility pulsing rings
@@ -145,6 +176,8 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
   activeConversationId,
   onSendMessage,
   onNewChat,
+  streetViewTarget = null,
+  onUpdateStreetViewTarget,
 }) => {
   const starCanvasRef = useRef<HTMLCanvasElement>(null);
   const mapContainerRef = useRef<HTMLDivElement>(null);
@@ -155,6 +188,16 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
   const markersRef = useRef<maplibregl.Marker[]>([]);
   const autoRotateRef = useRef<boolean>(false);
   const isUserInteractingRef = useRef<boolean>(false);
+
+  // Street View Pegman Person state & refs for dragging on the 3D globe
+  const [personCoords, setPersonCoords] = useState<{ lat: number; lng: number } | null>(() =>
+    streetViewTarget ? { lat: streetViewTarget.lat, lng: streetViewTarget.lng } : null
+  );
+  const personEntityRef = useRef<any>(null);
+  const personMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const isDraggingPersonRef = useRef<boolean>(false);
+  const streetViewTargetRef = useRef<StreetViewTarget | null>(null);
+  streetViewTargetRef.current = streetViewTarget || null;
 
   const envMeta = (import.meta as any).env || {};
   const cesiumToken =
@@ -172,10 +215,292 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
       // ignore
     }
   }
-  const [engineMode, setEngineMode] = useState<'cesium' | 'maplibre'>(() =>
-    cesiumToken ? 'cesium' : 'maplibre'
-  );
+  // The 3D globe needs to always be in 3D mode: keep primary engine as Cesium
+  const [engineMode] = useState<'cesium' | 'maplibre'>('cesium');
   const [cesiumReady, setCesiumReady] = useState<boolean>(false);
+
+  // 3-State Interactive Labels: 0 = Off, 1 = Regional (Countries + Cities), 2 = Full (Countries, Cities, Districts, Streets)
+  const [labelsState, setLabelsState] = useState<0 | 1 | 2>(() => {
+    try {
+      const saved = localStorage.getItem('freshaddy-labels-state');
+      if (saved === '0' || saved === '1' || saved === '2') return Number(saved) as 0 | 1 | 2;
+      return 2; // Default to Full Labels (Countries, Cities, Districts, and Streets)
+    } catch {
+      return 2;
+    }
+  });
+  const labelsCollectionRef = useRef<any>(null);
+  const placesLayerCesiumRef = useRef<any>(null);
+  const streetsLayerCesiumRef = useRef<any>(null);
+  const cartoLayerCesiumRef = useRef<any>(null);
+
+  // Sync person coordinates when streetViewTarget changes from cards/feed
+  useEffect(() => {
+    if (streetViewTarget) {
+      setPersonCoords({ lat: streetViewTarget.lat, lng: streetViewTarget.lng });
+    } else {
+      setPersonCoords(null);
+    }
+  }, [streetViewTarget?.lat, streetViewTarget?.lng]);
+
+  // Listen to photo loaded, 360 viewer navigation, or close events
+  useEffect(() => {
+    const onPhotoLoaded = (e: Event) => {
+      const detail = (e as CustomEvent<{ lat: number; lng: number }>).detail;
+      if (detail && typeof detail.lat === 'number' && typeof detail.lng === 'number') {
+        setPersonCoords({ lat: detail.lat, lng: detail.lng });
+      }
+    };
+    const onPersonMoved = (e: Event) => {
+      const detail = (e as CustomEvent<{ lat: number; lng: number }>).detail;
+      if (detail && typeof detail.lat === 'number' && typeof detail.lng === 'number') {
+        setPersonCoords({ lat: detail.lat, lng: detail.lng });
+      }
+    };
+    const onClosed = () => {
+      setPersonCoords(null);
+    };
+
+    window.addEventListener('freshaddy:streetview-photo-loaded', onPhotoLoaded);
+    window.addEventListener('freshaddy:streetview-person-moved', onPersonMoved);
+    window.addEventListener('freshaddy:streetview-closed', onClosed);
+    return () => {
+      window.removeEventListener('freshaddy:streetview-photo-loaded', onPhotoLoaded);
+      window.removeEventListener('freshaddy:streetview-person-moved', onPersonMoved);
+      window.removeEventListener('freshaddy:streetview-closed', onClosed);
+    };
+  }, []);
+
+  // Light green street view availability points and primitive collection on Cesium 3D Globe
+  const [availabilityPoints, setAvailabilityPoints] = useState<StreetAvailabilityPoint[]>([]);
+  const availabilityCollectionRef = useRef<{ points?: any; lines?: any } | null>(null);
+
+  // Fetch or generate light green street view availability dots whenever street view or selected event is active
+  useEffect(() => {
+    const spot = streetViewTarget
+      ? { lat: streetViewTarget.lat, lng: streetViewTarget.lng }
+      : selectedEvent
+      ? { lat: selectedEvent.lat, lng: selectedEvent.lng }
+      : null;
+
+    if (!spot) {
+      setAvailabilityPoints([]);
+      return;
+    }
+
+    let cancelled = false;
+    fetchStreetViewAvailabilityPoints(spot, 500)
+      .then((points) => {
+        if (!cancelled && points.length > 0) {
+          setAvailabilityPoints(points);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [streetViewTarget?.lat, streetViewTarget?.lng, selectedEvent?.id]);
+
+  // Render light green street view availability dots and connecting street lines on Cesium 3D globe
+  useEffect(() => {
+    const viewer = cesiumViewerRef.current;
+    const Cesium = (window as any).Cesium;
+    if (!viewer || viewer.isDestroyed() || !Cesium || !cesiumReady) return;
+
+    // Clean up previous availability primitives
+    if (availabilityCollectionRef.current) {
+      try {
+        if (availabilityCollectionRef.current.lines) {
+          viewer.scene.primitives.remove(availabilityCollectionRef.current.lines);
+        }
+        if (availabilityCollectionRef.current.points) {
+          viewer.scene.primitives.remove(availabilityCollectionRef.current.points);
+        }
+      } catch {}
+      availabilityCollectionRef.current = null;
+    }
+
+    if (availabilityPoints.length > 0) {
+      // 1. Group points by sequence to form connecting street pathways
+      const seqMap = new Map<string, Array<{ lat: number; lng: number }>>();
+      availabilityPoints.forEach((pt) => {
+        const seqKey = pt.sequenceId || 'default-arm';
+        if (!seqMap.has(seqKey)) seqMap.set(seqKey, []);
+        seqMap.get(seqKey)!.push({ lat: pt.lat, lng: pt.lng });
+      });
+
+      const polylineCollection = new Cesium.PolylineCollection();
+      seqMap.forEach((pts) => {
+        if (pts.length >= 2) {
+          const positions = pts.map((p) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 6));
+          polylineCollection.add({
+            positions,
+            width: 3.5,
+            material: Cesium.Material.fromType('Color', {
+              color: Cesium.Color.fromCssColorString('#05cb63').withAlpha(0.85),
+            }),
+          });
+        }
+      });
+      viewer.scene.primitives.add(polylineCollection);
+
+      // 2. Light green street view coverage dots with white outlines
+      const pointCollection = new Cesium.PointPrimitiveCollection();
+      availabilityPoints.forEach((pt) => {
+        const pointPrim = pointCollection.add({
+          position: Cesium.Cartesian3.fromDegrees(pt.lng, pt.lat, 7),
+          pixelSize: 8.5,
+          color: Cesium.Color.fromCssColorString('#05cb63'), // Light green / emerald
+          outlineColor: Cesium.Color.fromCssColorString('#ffffff'),
+          outlineWidth: 1.5,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        });
+        pointPrim._isAvailabilityDot = true;
+        pointPrim._pointData = pt;
+      });
+      viewer.scene.primitives.add(pointCollection);
+
+      availabilityCollectionRef.current = {
+        lines: polylineCollection,
+        points: pointCollection,
+      };
+    }
+
+    return () => {
+      if (viewer && !viewer.isDestroyed() && availabilityCollectionRef.current) {
+        try {
+          if (availabilityCollectionRef.current.lines) {
+            viewer.scene.primitives.remove(availabilityCollectionRef.current.lines);
+          }
+          if (availabilityCollectionRef.current.points) {
+            viewer.scene.primitives.remove(availabilityCollectionRef.current.points);
+          }
+        } catch {}
+        availabilityCollectionRef.current = null;
+      }
+    };
+  }, [availabilityPoints, cesiumReady]);
+
+  // Sync Cesium imagery reference label layers with labelsState
+  useEffect(() => {
+    if (placesLayerCesiumRef.current) {
+      placesLayerCesiumRef.current.show = labelsState > 0;
+    }
+    if (streetsLayerCesiumRef.current) {
+      streetsLayerCesiumRef.current.show = labelsState === 2;
+    }
+    if (cartoLayerCesiumRef.current) {
+      cartoLayerCesiumRef.current.show = labelsState === 2;
+    }
+  }, [labelsState]);
+
+  // Render high-contrast 3D vector labels for countries, major cities, districts, and streets on Cesium
+  useEffect(() => {
+    const viewer = cesiumViewerRef.current;
+    const Cesium = (window as any).Cesium;
+    if (!viewer || viewer.isDestroyed() || !Cesium || !cesiumReady) return;
+
+    if (labelsCollectionRef.current) {
+      try {
+        viewer.scene.primitives.remove(labelsCollectionRef.current);
+      } catch {}
+      labelsCollectionRef.current = null;
+    }
+
+    if (labelsState === 0) return;
+
+    const labelCollection = new Cesium.LabelCollection();
+
+    // Filter labels: State 1 = countries & cities only; State 2 = all (including districts & streets)
+    const itemsToRender = ALL_GEO_LABELS.filter((item) => {
+      if (labelsState === 1) {
+        return item.type === 'country' || item.type === 'city';
+      }
+      return true;
+    });
+
+    itemsToRender.forEach((item) => {
+      labelCollection.add({
+        position: Cesium.Cartesian3.fromDegrees(item.lng, item.lat, item.elevationM || 18),
+        text: item.name,
+        font:
+          item.type === 'country'
+            ? 'bold 15px "JetBrains Mono", sans-serif'
+            : item.type === 'city'
+            ? 'bold 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
+            : item.type === 'district'
+            ? '600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
+            : '500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+        fillColor: Cesium.Color.fromCssColorString(item.color),
+        outlineColor: Cesium.Color.fromCssColorString(item.outlineColor),
+        outlineWidth: item.outlineWidth,
+        style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+        verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
+        horizontalOrigin: Cesium.HorizontalOrigin.CENTER,
+        disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        distanceDisplayCondition: new Cesium.DistanceDisplayCondition(
+          item.minDistanceM,
+          item.maxDistanceM
+        ),
+        eyeOffset: new Cesium.Cartesian3(0, 0, -8),
+      });
+    });
+
+    // When an event is selected, dynamically float venue street/district label
+    if (selectedEvent && labelsState === 2) {
+      if (selectedEvent.venue) {
+        labelCollection.add({
+          position: Cesium.Cartesian3.fromDegrees(selectedEvent.lng, selectedEvent.lat, 35),
+          text: `📍 ${selectedEvent.venue}`,
+          font: 'bold 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+          fillColor: Cesium.Color.fromCssColorString('#38bdf8'),
+          outlineColor: Cesium.Color.fromCssColorString('#020617'),
+          outlineWidth: 3.0,
+          style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+          verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
+          horizontalOrigin: Cesium.HorizontalOrigin.CENTER,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          distanceDisplayCondition: new Cesium.DistanceDisplayCondition(0, 5000),
+          eyeOffset: new Cesium.Cartesian3(0, 0, -10),
+        });
+      }
+    }
+
+    viewer.scene.primitives.add(labelCollection);
+    labelsCollectionRef.current = labelCollection;
+
+    return () => {
+      if (viewer && !viewer.isDestroyed() && labelsCollectionRef.current) {
+        try {
+          viewer.scene.primitives.remove(labelsCollectionRef.current);
+        } catch {}
+        labelsCollectionRef.current = null;
+      }
+    };
+  }, [labelsState, cesiumReady, selectedEvent?.id]);
+
+  // When Street View opens, smoothly fly Cesium camera to street level in 3D perspective
+  useEffect(() => {
+    if (!streetViewTarget) return;
+    const viewer = cesiumViewerRef.current;
+    const Cesium = (window as any).Cesium;
+    if (viewer && !viewer.isDestroyed() && Cesium) {
+      viewer.camera.flyTo({
+        destination: Cesium.Cartesian3.fromDegrees(
+          streetViewTarget.lng,
+          streetViewTarget.lat - 0.0035,
+          520
+        ),
+        orientation: {
+          heading: Cesium.Math.toRadians(-15),
+          pitch: Cesium.Math.toRadians(-35),
+          roll: 0,
+        },
+        duration: 1.8,
+      });
+    }
+  }, [streetViewTarget?.lat, streetViewTarget?.lng]);
 
   const [autoRotate, setAutoRotate] = useState(false);
   const [radarState, setRadarState] = useState<0 | 1 | 2>(() => {
@@ -277,25 +602,37 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  // 2A. Initialize Cesium Ion + Google Photorealistic 3D Tiles Viewer (Primary God's Eye Engine)
+  // 2A. Initialize Cesium Ion + Google Photorealistic 3D Tiles Viewer (Primary God's Eye Engine - Always 3D Mode)
   useEffect(() => {
     const container = cesiumContainerRef.current;
     const Cesium = (window as any).Cesium;
-    if (!container || !Cesium || !cesiumToken) {
-      setEngineMode('maplibre');
+    if (!container || !Cesium) {
       return;
     }
 
     let viewer: any = null;
     let spinRaf: number = 0;
     let handler: any = null;
+    let isDraggingPerson = false;
+    let dragEntity: any = null;
 
     try {
-      Cesium.Ion.defaultAccessToken = cesiumToken;
+      if (cesiumToken && typeof cesiumToken === 'string' && cesiumToken.trim().length > 30) {
+        Cesium.Ion.defaultAccessToken = cesiumToken.trim();
+      }
+
+      // Explicit satellite baseLayer avoids default Cesium Ion 401 requests and prevents getDerivedResource undefined errors
+      const satelliteImageryProvider = new Cesium.UrlTemplateImageryProvider({
+        url: 'https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        maximumLevel: 19,
+        credit: 'Esri, Maxar, Earthstar Geographics',
+      });
+      const satelliteBaseLayer = new Cesium.ImageryLayer(satelliteImageryProvider);
 
       viewer = new Cesium.Viewer(container, {
         animation: false,
         baseLayerPicker: false,
+        baseLayer: satelliteBaseLayer,
         fullscreenButton: false,
         vrButton: false,
         geocoder: false,
@@ -308,8 +645,6 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
         navigationInstructionsInitiallyVisible: false,
         scene3DOnly: true,
         skyBox: false,
-        // Render on demand only (camera moves / data changes) instead of every frame:
-        // continuous rendering of Cesium + MapLibre together was hanging the browser on load.
         requestRenderMode: true,
         maximumRenderTimeChange: Infinity,
         contextOptions: {
@@ -323,6 +658,58 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
       cesiumViewerRef.current = viewer;
       (window as any).__freshaddy_cesium = viewer;
 
+      // 1. Countries, States, Major Cities & Districts Reference Labels
+      try {
+        const placesImageryProvider = new Cesium.UrlTemplateImageryProvider({
+          url: 'https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+          maximumLevel: 19,
+          credit: 'Esri, HERE, Garmin',
+        });
+        const placesLayer = viewer.imageryLayers.addImageryProvider(placesImageryProvider);
+        placesLayer.alpha = 1.0;
+        placesLayer.show = labelsState > 0;
+        placesLayerCesiumRef.current = placesLayer;
+      } catch (e) {
+        console.warn('[Cesium Places Layer notice]:', e);
+      }
+
+      // 2. Street Names, Highways & Transportation Reference (Visible when zooming in)
+      try {
+        const streetsImageryProvider = new Cesium.UrlTemplateImageryProvider({
+          url: 'https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
+          maximumLevel: 19,
+          credit: 'Esri, HERE, Garmin',
+        });
+        const streetsLayer = viewer.imageryLayers.addImageryProvider(streetsImageryProvider);
+        streetsLayer.alpha = 0.95;
+        streetsLayer.show = labelsState === 2;
+        streetsLayerCesiumRef.current = streetsLayer;
+      } catch (e) {
+        console.warn('[Cesium Streets Layer notice]:', e);
+      }
+
+      // 3. High-definition CartoDB Voyager Labels (Crisp localized street & district names)
+      try {
+        const cartoLabelsProvider = new Cesium.UrlTemplateImageryProvider({
+          url: 'https://a.basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}.png',
+          maximumLevel: 20,
+          credit: 'OpenStreetMap, CartoDB',
+        });
+        const cartoLayer = viewer.imageryLayers.addImageryProvider(cartoLabelsProvider);
+        cartoLayer.alpha = 0.95;
+        cartoLayer.show = labelsState === 2;
+        cartoLayerCesiumRef.current = cartoLayer;
+      } catch (e) {
+        console.warn('[Cesium Carto Labels notice]:', e);
+      }
+
+      // Prevent rendering from halting on any individual tile render error
+      if (viewer.scene && viewer.scene.renderError) {
+        viewer.scene.renderError.addEventListener((_scene: any, error: any) => {
+          console.warn('[Cesium Scene Render Notice]:', error?.message || error);
+        });
+      }
+
       // Configure deep-space transparent sky & bright cyan-blue atmospheric limb glow
       viewer.scene.backgroundColor = Cesium.Color.TRANSPARENT;
       viewer.scene.globe.baseColor = Cesium.Color.fromCssColorString('#041022');
@@ -335,42 +722,33 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
         viewer.scene.skyAtmosphere.brightnessShift = 0.12;
       }
 
-      // Load Cesium World Terrain + Bathymetry and Google Photorealistic 3D Tiles (Asset 2275207)
-      (async () => {
-        try {
-          if (typeof Cesium.createWorldTerrainAsync === 'function') {
-            const terrain = await Cesium.createWorldTerrainAsync();
-            if (!viewer.isDestroyed()) {
-              viewer.terrainProvider = terrain;
-            }
-          }
-        } catch (e) {
-          console.warn('[Cesium Terrain fallback]:', e);
-        }
-
-        try {
-          // Asset 2275207 = Google Photorealistic 3D Tiles on Cesium Ion
-          const tileset = await Cesium.Cesium3DTileset.fromIonAssetId(2275207, {
-            // Lighter on first load: fewer, coarser tiles instead of max detail immediately.
-            maximumScreenSpaceError: 32,
-          });
-          if (!viewer.isDestroyed()) {
-            viewer.scene.primitives.add(tileset);
-          }
-        } catch (e) {
-          console.warn('[Cesium Google 3D Tiles fallback to OSM Buildings]:', e);
+      // Load Cesium World Terrain and Google Photorealistic 3D Tiles only when a valid Ion token is configured
+      if (cesiumToken && typeof cesiumToken === 'string' && cesiumToken.trim().length > 30) {
+        (async () => {
           try {
-            if (typeof Cesium.createOsmBuildingsAsync === 'function') {
-              const osmBuildings = await Cesium.createOsmBuildingsAsync();
+            if (typeof Cesium.createWorldTerrainAsync === 'function') {
+              const terrain = await Cesium.createWorldTerrainAsync();
               if (!viewer.isDestroyed()) {
-                viewer.scene.primitives.add(osmBuildings);
+                viewer.terrainProvider = terrain;
               }
             }
-          } catch {
-            // ignore
+          } catch (e: any) {
+            console.warn('[Cesium Terrain notice]:', e?.message || e);
           }
-        }
-      })();
+
+          try {
+            // Asset 2275207 = Google Photorealistic 3D Tiles on Cesium Ion
+            const tileset = await Cesium.Cesium3DTileset.fromIonAssetId(2275207, {
+              maximumScreenSpaceError: 32,
+            });
+            if (!viewer.isDestroyed()) {
+              viewer.scene.primitives.add(tileset);
+            }
+          } catch (e: any) {
+            console.warn('[Cesium Google 3D Tiles notice]:', e?.message || e);
+          }
+        })();
+      }
 
       // Initial orbital camera position centered and filling viewport
       viewer.camera.setView({
@@ -407,11 +785,111 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
       viewer.camera.percentageChanged = 0.01;
       viewer.camera.changed.addEventListener(onCameraChanged);
 
-      // Click handler on Cesium entities (Event Reticle Pins)
+      // Drag and Click handler on Cesium entities (Pegman Person Icon, Event Reticle Pins, Cams, Alerts)
       handler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
+
+      // LEFT DOWN: start dragging Pegman if clicked
       handler.setInputAction((movement: any) => {
         isUserInteractingRef.current = true;
         const picked = viewer.scene.pick(movement.position);
+        if (Cesium.defined(picked) && picked.id && picked.id._isPersonIcon) {
+          isDraggingPerson = true;
+          isDraggingPersonRef.current = true;
+          dragEntity = picked.id;
+          viewer.scene.screenSpaceCameraController.enableInputs = false;
+          if (viewer.canvas) viewer.canvas.style.cursor = 'grabbing';
+          haptic.globePinLight();
+        }
+      }, Cesium.ScreenSpaceEventType.LEFT_DOWN);
+
+      // MOUSE MOVE: drag Pegman along 3D terrain/globe surface in real time
+      handler.setInputAction((movement: any) => {
+        if (isDraggingPerson && dragEntity) {
+          let cartesian: any = null;
+          try {
+            cartesian = viewer.scene.pickPosition(movement.endPosition);
+          } catch {}
+          if (!cartesian && viewer.scene.globe) {
+            const ray = viewer.camera.getPickRay(movement.endPosition);
+            cartesian = viewer.scene.globe.pick(ray, viewer.scene);
+          }
+          if (cartesian) {
+            const carto = Cesium.Cartographic.fromCartesian(cartesian);
+            const lng = Cesium.Math.toDegrees(carto.longitude);
+            const lat = Cesium.Math.toDegrees(carto.latitude);
+            dragEntity.position = Cesium.Cartesian3.fromDegrees(lng, lat, 25);
+          }
+        }
+      }, Cesium.ScreenSpaceEventType.MOUSE_MOVE);
+
+      // LEFT UP: drop Pegman and trigger Street View update at new position
+      handler.setInputAction((movement: any) => {
+        isUserInteractingRef.current = false;
+        if (isDraggingPerson) {
+          isDraggingPerson = false;
+          isDraggingPersonRef.current = false;
+          dragEntity = null;
+          viewer.scene.screenSpaceCameraController.enableInputs = true;
+          if (viewer.canvas) viewer.canvas.style.cursor = 'default';
+          haptic.globePin();
+
+          let cartesian: any = null;
+          try {
+            cartesian = viewer.scene.pickPosition(movement.position);
+          } catch {}
+          if (!cartesian && viewer.scene.globe) {
+            const ray = viewer.camera.getPickRay(movement.position);
+            cartesian = viewer.scene.globe.pick(ray, viewer.scene);
+          }
+          if (cartesian) {
+            const carto = Cesium.Cartographic.fromCartesian(cartesian);
+            const lng = Cesium.Math.toDegrees(carto.longitude);
+            const lat = Cesium.Math.toDegrees(carto.latitude);
+            setPersonCoords({ lat, lng });
+            if (streetViewTargetRef.current) {
+              onUpdateStreetViewTarget?.({
+                ...streetViewTargetRef.current,
+                lat,
+                lng,
+              });
+            }
+            window.dispatchEvent(
+              new CustomEvent('freshaddy:update-street-view', {
+                detail: { lat, lng },
+              })
+            );
+          }
+        }
+      }, Cesium.ScreenSpaceEventType.LEFT_UP);
+
+      // LEFT CLICK: Select pin, cam, alert, availability dot, or click globe to move Pegman
+      handler.setInputAction((movement: any) => {
+        if (isDraggingPersonRef.current) return;
+        const picked = viewer.scene.pick(movement.position);
+
+        // Click light green street view availability dot to snap Pegman directly to it
+        if (picked && picked.primitive && picked.primitive._isAvailabilityDot && picked.primitive._pointData) {
+          const pt = picked.primitive._pointData;
+          haptic.globePin();
+          setPersonCoords({ lat: pt.lat, lng: pt.lng });
+          if (streetViewTargetRef.current) {
+            onUpdateStreetViewTarget?.({
+              ...streetViewTargetRef.current,
+              lat: pt.lat,
+              lng: pt.lng,
+            });
+          }
+          window.dispatchEvent(
+            new CustomEvent('freshaddy:update-street-view', {
+              detail: { lat: pt.lat, lng: pt.lng },
+            })
+          );
+          return;
+        }
+
+        if (Cesium.defined(picked) && picked.id && picked.id._isPersonIcon) {
+          return;
+        }
         if (Cesium.defined(picked) && picked.id && picked.id._cameraData) {
           const cam = picked.id._cameraData as PublicCamera;
           haptic.globePin();
@@ -432,7 +910,6 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
           haptic.globePin();
           setActiveAlertCard(hf);
           const [lng, lat] = hf.geometry.type === 'Polygon' ? hf.geometry.coordinates[0][0] : hf.geometry.coordinates;
-          // Dive to aerial inspection height (650m - 1200m) to inspect the affected area (Image 3)
           viewer.camera.flyTo({
             destination: Cesium.Cartesian3.fromDegrees(lng, lat - 0.003, 850),
             orientation: {
@@ -459,15 +936,41 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
             },
             duration: 2.2,
           });
+          return;
+        }
+
+        // Click anywhere on globe surface while Street View is open to relocate Pegman person
+        if (streetViewTargetRef.current) {
+          let cartesian: any = null;
+          try {
+            cartesian = viewer.scene.pickPosition(movement.position);
+          } catch {}
+          if (!cartesian && viewer.scene.globe) {
+            const ray = viewer.camera.getPickRay(movement.position);
+            cartesian = viewer.scene.globe.pick(ray, viewer.scene);
+          }
+          if (cartesian) {
+            const carto = Cesium.Cartographic.fromCartesian(cartesian);
+            const lng = Cesium.Math.toDegrees(carto.longitude);
+            const lat = Cesium.Math.toDegrees(carto.latitude);
+            haptic.globePin();
+            setPersonCoords({ lat, lng });
+            if (streetViewTargetRef.current) {
+              onUpdateStreetViewTarget?.({
+                ...streetViewTargetRef.current,
+                lat,
+                lng,
+              });
+            }
+            window.dispatchEvent(
+              new CustomEvent('freshaddy:update-street-view', {
+                detail: { lat, lng },
+              })
+            );
+          }
         }
       }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
 
-      handler.setInputAction(() => {
-        isUserInteractingRef.current = true;
-      }, Cesium.ScreenSpaceEventType.LEFT_DOWN);
-      handler.setInputAction(() => {
-        isUserInteractingRef.current = false;
-      }, Cesium.ScreenSpaceEventType.LEFT_UP);
       handler.setInputAction(() => {
         isUserInteractingRef.current = true;
       }, Cesium.ScreenSpaceEventType.WHEEL);
@@ -491,8 +994,7 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
 
       setCesiumReady(true);
     } catch (err) {
-      console.warn('[GlobeView] Cesium init error, falling back to MapLibre 3D Globe:', err);
-      setEngineMode('maplibre');
+      console.warn('[GlobeView] Cesium 3D Globe init notice:', err);
     }
 
     return () => {
@@ -515,22 +1017,22 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
     };
   }, [cesiumToken]);
 
-  // Populate Cesium Entities for Events + God's Eye Street Telemetry (`VEH-xxxxxx`, Camera Nodes)
+  // Populate Cesium Entities for Events + Small Person Icon (Pegman) + God's Eye Street Telemetry
   useEffect(() => {
     const viewer = cesiumViewerRef.current;
     const Cesium = (window as any).Cesium;
     if (!viewer || viewer.isDestroyed() || !Cesium || !cesiumReady) return;
 
-    // Remove previous dynamic event entities
+    // Remove previous dynamic event entities and person entities
     const toRemove: any[] = [];
     viewer.entities.values.forEach((ent: any) => {
-      if (ent._isDynamicGodsEye) {
+      if (ent._isDynamicGodsEye || ent._isPersonIcon) {
         toRemove.push(ent);
       }
     });
     toRemove.forEach((ent) => viewer.entities.remove(ent));
 
-    // If an event is selected, only show the selected event; otherwise show all events
+    // 1. Keep the location pin of the venue event
     const displayEvents = selectedEvent
       ? events.filter((ev) => ev.id === selectedEvent.id)
       : events;
@@ -538,9 +1040,8 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
     displayEvents.forEach((ev) => {
       const isSelected = selectedEvent?.id === ev.id;
       const accent = isSelected ? '#38bdf8' : activeMood.color || '#22d3ee';
-      const cleanTitle = ev.title.length > 22 ? ev.title.slice(0, 21) + '…' : ev.title;
 
-      // Event Pin Billboard (Labels removed per user instruction)
+      // Event Pin Billboard (always clearly visible in 3D)
       const pinEntity = viewer.entities.add({
         position: Cesium.Cartesian3.fromDegrees(ev.lng, ev.lat, 35),
         billboard: {
@@ -554,7 +1055,56 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
       pinEntity._isDynamicGodsEye = true;
       pinEntity._freshaddyEvent = ev;
     });
-  }, [events, selectedEvent, activeMood, cesiumReady, onSelectEvent]);
+
+    // 2. Small Person Icon (Pegman) on 3D globe to show location of Mapillary street view
+    if (personCoords) {
+      const personEntity = viewer.entities.add({
+        position: Cesium.Cartesian3.fromDegrees(personCoords.lng, personCoords.lat, 25),
+        billboard: {
+          image: createPegmanDataUrl(),
+          width: 38,
+          height: 46,
+          verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+      });
+      personEntity._isPersonIcon = true;
+      personEntityRef.current = personEntity;
+
+      // Luminous cyan location ring on the ground under Pegman (as shown in design mockup)
+      const ringEntity = viewer.entities.add({
+        position: Cesium.Cartesian3.fromDegrees(personCoords.lng, personCoords.lat, 4),
+        ellipse: {
+          semiMinorAxis: 14.0,
+          semiMajorAxis: 14.0,
+          material: Cesium.Color.fromCssColorString('#22d3ee').withAlpha(0.35),
+          outline: true,
+          outlineColor: Cesium.Color.fromCssColorString('#ffffff'),
+          outlineWidth: 2.0,
+          height: 4,
+        },
+      });
+      ringEntity._isPersonIcon = true;
+
+      // Subtle green dashed line connecting venue event pin to street view person position
+      if (selectedEvent) {
+        const lineEntity = viewer.entities.add({
+          polyline: {
+            positions: [
+              Cesium.Cartesian3.fromDegrees(selectedEvent.lng, selectedEvent.lat, 20),
+              Cesium.Cartesian3.fromDegrees(personCoords.lng, personCoords.lat, 20),
+            ],
+            width: 2.5,
+            material: new Cesium.PolylineDashMaterialProperty({
+              color: Cesium.Color.fromCssColorString('#05cb63'),
+              dashLength: 12,
+            }),
+          },
+        });
+        lineEntity._isDynamicGodsEye = true;
+      }
+    }
+  }, [events, selectedEvent, activeMood, cesiumReady, onSelectEvent, personCoords]);
 
   // 2B. Initialize MapLibre GL v6 3D Satellite + Hybrid Street + 3D Buildings Globe (Always warm & synced)
   useEffect(() => {
@@ -584,6 +1134,24 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
           tileSize: 256,
           maxzoom: 19,
           attribution: 'Esri',
+        },
+        'esri-transportation-labels': {
+          type: 'raster',
+          tiles: [
+            'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
+          ],
+          tileSize: 256,
+          maxzoom: 19,
+          attribution: 'Esri',
+        },
+        'carto-voyager-labels': {
+          type: 'raster',
+          tiles: [
+            'https://a.basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}.png',
+          ],
+          tileSize: 256,
+          maxzoom: 20,
+          attribution: 'OpenStreetMap, CartoDB',
         },
       },
       layers: [
@@ -624,6 +1192,46 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
               0.85,
               14,
               0.95,
+            ],
+          },
+        },
+        {
+          id: 'hybrid-transportation-labels',
+          type: 'raster',
+          source: 'esri-transportation-labels',
+          minzoom: 10,
+          maxzoom: 20,
+          paint: {
+            'raster-opacity': [
+              'interpolate',
+              ['linear'],
+              ['zoom'],
+              10,
+              0.4,
+              13,
+              0.85,
+              16,
+              1.0,
+            ],
+          },
+        },
+        {
+          id: 'hybrid-carto-street-labels',
+          type: 'raster',
+          source: 'carto-voyager-labels',
+          minzoom: 12,
+          maxzoom: 20,
+          paint: {
+            'raster-opacity': [
+              'interpolate',
+              ['linear'],
+              ['zoom'],
+              12,
+              0.45,
+              14,
+              0.85,
+              17,
+              1.0,
             ],
           },
         },
@@ -871,7 +1479,61 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
 
       markersRef.current.push(marker);
     });
-  }, [events, selectedEvent, activeMood, onSelectEvent]);
+
+    // 2. Small Person Icon (Pegman) on MapLibre layer showing location of Mapillary street view
+    if (personMarkerRef.current) {
+      personMarkerRef.current.remove();
+      personMarkerRef.current = null;
+    }
+
+    if (personCoords) {
+      const pegmanEl = document.createElement('div');
+      pegmanEl.className = 'freshaddy-pegman-marker select-none';
+      pegmanEl.style.cssText = `
+        width: 36px;
+        height: 42px;
+        cursor: grab;
+        z-index: 60;
+        transform-origin: bottom center;
+        filter: drop-shadow(0 4px 10px rgba(5, 203, 99, 0.55));
+      `;
+      pegmanEl.innerHTML = createPegmanIconSvg();
+
+      const marker = new maplibregl.Marker({
+        element: pegmanEl,
+        draggable: true,
+        anchor: 'bottom',
+      })
+        .setLngLat([personCoords.lng, personCoords.lat])
+        .addTo(map);
+
+      marker.on('dragstart', () => {
+        pegmanEl.style.cursor = 'grabbing';
+        haptic.globePinLight();
+      });
+
+      marker.on('dragend', () => {
+        pegmanEl.style.cursor = 'grab';
+        const pos = marker.getLngLat();
+        haptic.globePin();
+        setPersonCoords({ lat: pos.lat, lng: pos.lng });
+        if (streetViewTargetRef.current) {
+          onUpdateStreetViewTarget?.({
+            ...streetViewTargetRef.current,
+            lat: pos.lat,
+            lng: pos.lng,
+          });
+        }
+        window.dispatchEvent(
+          new CustomEvent('freshaddy:update-street-view', {
+            detail: { lat: pos.lat, lng: pos.lng },
+          })
+        );
+      });
+
+      personMarkerRef.current = marker;
+    }
+  }, [events, selectedEvent, activeMood, onSelectEvent, personCoords, onUpdateStreetViewTarget]);
 
   // 4. Fly to selectedEvent when changed from feed/cards (both Cesium 3D and MapLibre)
   useEffect(() => {
@@ -1147,7 +1809,6 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
     const onSetRadar = (e: Event) => {
       const custom = e as CustomEvent<{ enabled?: boolean; opacity?: number }>;
       if (typeof custom.detail?.enabled === 'boolean') {
-        if (custom.detail.enabled) setEngineMode('maplibre');
         setRadarState(custom.detail.enabled ? 2 : 0);
         try {
           localStorage.setItem('radar-state', custom.detail.enabled ? '2' : '0');
@@ -2253,7 +2914,6 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
           onClick={() => {
             haptic.globePinLight();
             const next = ((radarState + 1) % 3) as 0 | 1 | 2;
-            if (next > 0) setEngineMode('maplibre');
             setRadarState(next);
             try {
               localStorage.setItem('radar-state', String(next));
@@ -2373,6 +3033,71 @@ export const GlobeView: React.FC<GlobeViewProps> = ({
             <div
               className={`w-1 h-1 rounded-full transition-all duration-300 ${
                 camerasState === 2 ? 'bg-emerald-400 shadow-[0_0_4px_#34d399]' : 'bg-slate-700'
+              }`}
+            />
+          </div>
+        </button>
+
+        {/* 3-State Interactive Cartographic Labels Pill (Countries, Cities, Districts, Streets) */}
+        <button
+          type="button"
+          onClick={() => {
+            haptic.globePinLight();
+            const next = ((labelsState + 1) % 3) as 0 | 1 | 2;
+            setLabelsState(next);
+            try {
+              localStorage.setItem('freshaddy-labels-state', String(next));
+            } catch {}
+          }}
+          title={
+            labelsState === 0
+              ? 'Labels: Off (Tap for Countries & Cities)'
+              : labelsState === 1
+              ? 'Labels: Regional (Countries + Major Cities; Tap for Full with Streets)'
+              : 'Labels: Full (Countries, Cities, Districts & Streets; Tap to Turn Off)'
+          }
+          aria-label={`Cartographic labels: ${
+            labelsState === 0 ? 'Off' : labelsState === 1 ? 'Countries and Cities' : 'Full with Districts and Streets'
+          }`}
+          className="app-globe-tactical-pill relative h-7 px-2.5 rounded-full bg-slate-950/85 border border-slate-700/80 flex items-center justify-start overflow-hidden shadow-md backdrop-blur-md active:scale-95 transition-all cursor-pointer group select-none"
+        >
+          {/* Animated Left-to-Right Highlight Background */}
+          <div
+            className="absolute left-0 top-0 bottom-0 bg-sky-500/25 border-r border-sky-400/50 transition-all duration-300 pointer-events-none"
+            style={{
+              width: labelsState === 1 ? '50%' : labelsState === 2 ? '100%' : '0%',
+            }}
+          />
+
+          {/* Foreground Icon & Label */}
+          <div className="relative z-10 flex items-center gap-1.5 pointer-events-none">
+            <Tag
+              size={12}
+              className={`app-globe-pill-icon transition-colors duration-300 ${
+                labelsState > 0
+                  ? 'text-sky-300 drop-shadow-[0_0_6px_rgba(56,189,248,0.5)]'
+                  : 'text-slate-400'
+              }`}
+            />
+            <span
+              className={`app-globe-pill-text font-mono text-[9px] font-bold tracking-wider transition-colors duration-300 ${
+                labelsState > 0 ? 'text-sky-200' : 'text-slate-400'
+              }`}
+            >
+              Labels
+            </span>
+          </div>
+
+          {/* Tactical 2-Dot Meter Indicator on Right */}
+          <div className="relative z-10 ml-2 flex items-center gap-1 pointer-events-none">
+            <div
+              className={`w-1 h-1 rounded-full transition-all duration-300 ${
+                labelsState >= 1 ? 'bg-sky-400 shadow-[0_0_4px_#38bdf8]' : 'bg-slate-700'
+              }`}
+            />
+            <div
+              className={`w-1 h-1 rounded-full transition-all duration-300 ${
+                labelsState === 2 ? 'bg-sky-400 shadow-[0_0_4px_#38bdf8]' : 'bg-slate-700'
               }`}
             />
           </div>

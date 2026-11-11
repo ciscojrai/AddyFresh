@@ -85,6 +85,9 @@ export const EventModal: React.FC<EventModalProps> = ({
         title="Tap handle to close"
       >
         <div className="w-14 h-1.5 rounded-full bg-slate-500 group-hover:bg-cyan-400 group-hover:w-16 transition-all duration-200 shadow-sm" />
+        <span className="text-[9px] text-slate-500 group-hover:text-cyan-300 tracking-wider uppercase mt-1 font-medium transition-colors">
+          Slide down to close
+        </span>
       </div>
 
       {/* 2. ID Card Details (no picture, compact layout matching Street View slide-up) */}

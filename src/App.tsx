@@ -6,6 +6,7 @@ import { ChatView, ChatConversation, MuseGlobeAction } from './components/ChatVi
 import { SavedView } from './components/SavedView';
 import { FestivalFeed } from './components/FestivalFeed';
 import { BottomControls } from './components/BottomControls';
+import { NewsArticleFeed } from './components/NewsArticleFeed';
 import { EventModal } from './components/EventModal';
 import { StreetViewPanel } from './components/StreetViewPanel';
 import { PhoneStatusBar } from './components/PhoneStatusBar';
@@ -160,7 +161,7 @@ export default function App() {
   // State
   const [events, setEvents] = useState<EventItem[]>([...EVENTS_DATA, ...LIVE_SPORTS_DATA, ...REALITY_TV_DATA, ...COLLAPSED_PILLS_DATA]);
   const [activeMood, setActiveMood] = useState<Mood>(MOODS[0]); // Electric Pulse default
-  const [activeNav, setActiveNav] = useState<ActiveNav>('home');
+  const [activeNav, setActiveNav] = useState<ActiveNav>('play');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedEvent, setSelectedEvent] = useState<EventItem | null>(null);
   const [inspectEvent, setInspectEvent] = useState<EventItem | null>(null);
@@ -214,6 +215,42 @@ export default function App() {
   const effectiveDeviceMode: 'phone' | 'tablet' | 'tv' =
     deviceMode === 'auto' ? 'phone' : deviceMode;
   const isHorizontalSplit = effectiveDeviceMode === 'tablet' || effectiveDeviceMode === 'tv';
+  const [forceLandscapeCss, setForceLandscapeCss] = useState(false);
+  const orientationLockedRef = useRef(false);
+
+  const isPortraitViewport = () =>
+    typeof window !== 'undefined' && window.matchMedia('(orientation: portrait)').matches;
+
+  const releaseOrientationLock = useCallback(() => {
+    try {
+      if (orientationLockedRef.current) {
+        screen.orientation?.unlock?.();
+      }
+    } catch {
+      // unlock throws if the page never locked orientation
+    }
+    orientationLockedRef.current = false;
+    setForceLandscapeCss(false);
+  }, []);
+
+  const requestLandscapeOrientation = useCallback(async () => {
+    if (!isPortraitViewport()) {
+      setForceLandscapeCss(false);
+      return;
+    }
+    try {
+      const lock = screen.orientation?.lock?.bind(screen.orientation);
+      if (lock) {
+        await lock('landscape');
+        orientationLockedRef.current = true;
+        setForceLandscapeCss(false);
+        return;
+      }
+    } catch {
+      // iOS Safari and some browsers reject lock() outside fullscreen
+    }
+    setForceLandscapeCss(true);
+  }, []);
 
   // Globe Position Toggle:
   // Mobile default: 'top' (Axis Swapped -> 'bottom')
@@ -227,12 +264,28 @@ export default function App() {
     if (target === 'phone') {
       setGlobePosition('top');
       setIsSwapped(false);
+      releaseOrientationLock();
     } else {
       // Tablet and TV default: globe left, axis swap off (not highlighted)
       setGlobePosition('left');
       setIsSwapped(false);
+      void requestLandscapeOrientation();
     }
   };
+
+  useEffect(() => {
+    if (effectiveDeviceMode === 'phone') {
+      releaseOrientationLock();
+      return;
+    }
+    const mq = window.matchMedia('(orientation: portrait)');
+    const onChange = () => {
+      void requestLandscapeOrientation();
+    };
+    mq.addEventListener('change', onChange);
+    void requestLandscapeOrientation();
+    return () => mq.removeEventListener('change', onChange);
+  }, [effectiveDeviceMode, releaseOrientationLock, requestLandscapeOrientation]);
 
   // Transient active highlight state for 3D Globe swap button (clears as soon as swap triggers/completes)
   const [isGlobeSwapActive, setIsGlobeSwapActive] = useState(false);
@@ -872,6 +925,7 @@ export default function App() {
   return (
     <div
       data-device={effectiveDeviceMode}
+      data-force-landscape={forceLandscapeCss ? 'true' : 'false'}
       data-globe-pos={globePosition}
       className="app-shell min-h-screen w-full bg-[#05070e] text-slate-100 flex flex-col items-center justify-center p-0 sm:p-4 select-none font-sans overflow-x-hidden"
     >
@@ -1033,6 +1087,8 @@ export default function App() {
                 activeConversationId={activeConversationId}
                 onSendMessage={handleSendMessageInChat}
                 onNewChat={handleNewChat}
+                streetViewTarget={streetViewTarget}
+                onUpdateStreetViewTarget={(target) => setStreetViewTarget(target)}
               />
             </div>
 
@@ -1132,7 +1188,7 @@ export default function App() {
                       (e) =>
                         e.title.toLowerCase().includes(pill.toLowerCase()) ||
                         e.category.toLowerCase().includes(pill.toLowerCase()) ||
-                        e.tags.some((t) => t.toLowerCase().includes(pill.toLowerCase()))
+                        e.tags?.some((t) => t.toLowerCase().includes(pill.toLowerCase()))
                     );
                     if (matchedEvent) {
                       handleSelectEvent(matchedEvent);
@@ -1158,24 +1214,37 @@ export default function App() {
               </div>
             ) : (
               <div className="flex-1 min-h-0 w-full overflow-hidden flex flex-col">
-                {/* Home Icon: Infinite scrolling feed of ID cards */}
+                {/* Check Icon: News article style feed (Sources: Google links & public Reddit posts) */}
                 {activeNav === 'home' && (
+                  <NewsArticleFeed
+                    onDiscussArticle={(art) => {
+                      setActiveNav('chat');
+                      handleSearchToChat(`Discuss news: ${art.phrase}`);
+                    }}
+                    onOpenEventLocation={(place) => {
+                      const matched = events.find(
+                        (e) =>
+                          e.city.toLowerCase().includes(place.toLowerCase()) ||
+                          place.toLowerCase().includes(e.city.toLowerCase())
+                      );
+                      if (matched) {
+                        handleSelectEvent(matched);
+                      }
+                    }}
+                  />
+                )}
+
+                {/* Play Icon: Combined Event Feed (Still photos and videos together in one stream, playing through) */}
+                {activeNav === 'play' && (
                   <HomeFeed
                     events={events}
+                    videos={FESTIVAL_VIDEOS}
                     selectedEvent={selectedEvent}
                     likedEventIds={likedEventIds}
                     onSelectEvent={handleSelectEvent}
                     onToggleLike={handleToggleLike}
                     onOpenStreetView={(target) => setStreetViewTarget(target)}
                     onRefresh={handleRefreshHomeFeed}
-                  />
-                )}
-
-                {/* Play Icon: YouTube Clips of saved music festivals */}
-                {activeNav === 'play' && (
-                  <FestivalFeed
-                    videos={FESTIVAL_VIDEOS}
-                    onOpenStreetView={(target) => setStreetViewTarget(target)}
                   />
                 )}
 

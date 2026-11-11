@@ -42,20 +42,7 @@ export const BottomControls: React.FC<BottomControlsProps> = ({
     <footer aria-label="Application Controls" className="w-full bg-[#05070e] border-t border-slate-900 px-4 py-2 flex flex-col gap-2 shrink-0 select-none z-30">
       {/* Row 1: Primary Navigation Icons (Check, Play, Search, Chat, Heart) */}
       <nav aria-label="Main Navigation" className="flex items-center justify-between px-2">
-        {/* Check Mark (Home / Discovery Feed) */}
-        <button
-          onClick={() => onNavChange('home')}
-          className={`relative p-2.5 rounded-full transition-all duration-200 cursor-pointer ${
-            activeNav === 'home'
-              ? 'ring-2 ring-purple-500 bg-purple-950/40 text-purple-400 shadow-[0_0_16px_rgba(168,85,247,0.5)]'
-              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
-          }`}
-          title="Discover Feed"
-        >
-          <Check size={20} className="stroke-[2.5]" />
-        </button>
-
-        {/* Play (Festivals) */}
+        {/* Play: Event Feed (Combined photos & videos playing through) - ALL THE WAY LEFT */}
         <button
           onClick={() => onNavChange('play')}
           className={`relative p-2.5 rounded-full transition-all duration-200 cursor-pointer ${
@@ -63,9 +50,24 @@ export const BottomControls: React.FC<BottomControlsProps> = ({
               ? 'ring-2 ring-yellow-400 bg-yellow-950/40 text-yellow-400 shadow-[0_0_16px_rgba(250,204,21,0.5)]'
               : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
           }`}
-          title="Festival Video Clips"
+          title="Event Feed (Photos & Videos Stream)"
+          aria-label="Event Feed (Photos and Videos)"
         >
           <Play size={20} className="fill-current stroke-[2.2]" />
+        </button>
+
+        {/* Check Mark: News Article Style Feed (Reddit posts, Google links, scores, F1) - ON RIGHT OF PLAY */}
+        <button
+          onClick={() => onNavChange('home')}
+          className={`relative p-2.5 rounded-full transition-all duration-200 cursor-pointer ${
+            activeNav === 'home'
+              ? 'ring-2 ring-purple-500 bg-purple-950/40 text-purple-400 shadow-[0_0_16px_rgba(168,85,247,0.5)]'
+              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
+          }`}
+          title="News Article Feed (Reddit & Google Sources)"
+          aria-label="News Article Feed"
+        >
+          <Check size={20} className="stroke-[2.5]" />
         </button>
 
         {/* Search */}
